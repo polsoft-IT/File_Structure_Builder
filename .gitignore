@@ -1,0 +1,37 @@
+
+# Build artifacts (outputs land in the project root; build files live in builder/)
+build/
+build_*/
+dist/
+dist_*/
+dist_fast/
+dist_portable/
+*.spec.bak
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Recovered / decompiled leftovers (not part of the project)
+recovered/
+
+# Large source image (icon.ico is the shipped asset)
+ico.png
+
+# Aider Studio (auto-added)
+REPO_MAP.md
+.aider/
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
