@@ -111,6 +111,12 @@ Before creating a project, you can:
 - initialize a Git repository,
 - perform a dry run without creating files.
 
+### Languages
+
+The interface can be switched between languages from the **🌐 Languages** menu in the menu bar. The menus, toolbar, panel titles, tabs and status bar update immediately, and the choice is remembered between sessions.
+
+Language packs live in the `langs/` folder as UTF-8 JSON files — one per language (English, Polish, German, Spanish, French). The English source text is used as the lookup key, so any string that has not been translated yet simply falls back to English. Adding a new language is just a matter of dropping another `xx.json` file into `langs/`.
+
 ## Quick Start
 
 ### Running from Source Code
@@ -218,7 +224,7 @@ Useful CLI options:
 | `Ctrl+O` | Open JSON |
 | `Ctrl+Shift+O` | Open and Detect Format |
 | `Ctrl+T` | Save as TXT |
-| `Ctrl+Y` | Save as YAML |
+| `Ctrl+Shift+Y` | Save as YAML |
 | `Ctrl+B` | Export BAT |
 | `Ctrl+W` | Clear Structure |
 | `Ctrl+Z` | Undo |
@@ -232,7 +238,7 @@ Useful CLI options:
 | `F5` | Refresh Preview |
 | `Alt+F4` | Close Application |
 
-> **Note on `Ctrl+Y`:** the shortcut is assigned to both "Save as YAML" and "Redo". Qt honors only one of those bindings, so one of the two shortcuts may not respond — use the corresponding menu entry in that case.
+> **Note:** `Ctrl+Y` is reserved for Redo, so YAML is saved with `Ctrl+Shift+Y`.
 
 ## Building the Application
 All build files live in the `builder/` directory. Each script runs from the project root (it changes to its own parent folder), installs the dependencies from `requirements-build.txt`, and writes its output to the project root — so you can invoke them from anywhere.
@@ -308,7 +314,7 @@ Or without pytest:
 Check syntax:
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile file_structure_builder.py fsb_cli.py
+.\.venv\Scripts\python.exe -m py_compile file_structure_builder.py fsb_cli.py fsb_core.py fsb_i18n.py
 ```
 
 > The `test_post_generation_command_runs_in_output_directory` test shells out to `python ...`, so it requires `python` to be available on `PATH` (for example after activating `.venv`).
@@ -331,7 +337,7 @@ Check syntax:
 
 ## About the Program
 
-**File Structure Builder v1.4.0**<br>
+**File Structure Builder v1.5.0**<br>
 Author: Sebastian Januchowski<br>
 polsoft.ITS Dev<br>
 Email: [polsoft.its@mail.com](mailto:polsoft.its@mail.com)<br>
@@ -339,7 +345,8 @@ GitHub: [polsoft-it](https://github.com/polsoft-it)
 
 ## License
 
-A separate license file has not yet been defined in this repository. Before public distribution, it is worth adding a chosen open source license or information about the terms of use.
+Released under the [MIT License](LICENSE).<br>
+Copyright (c) 2026 Sebastian Januchowski (polsoft.ITS).
 
 ---
 

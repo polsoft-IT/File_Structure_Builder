@@ -4,6 +4,7 @@
 # Lives in builder/ and resolves every path against the project root
 # (the parent of this file), so it works regardless of the current directory.
 
+import glob
 import os
 # SPECPATH is provided by PyInstaller and points at this spec's folder.
 BUILDER_DIR = os.path.abspath(SPECPATH)  # noqa: F821 (injected by PyInstaller)
@@ -17,6 +18,11 @@ hiddenimports = ["yaml"]
 icon_file = proj("icon.ico")
 icon_path = icon_file if os.path.isfile(icon_file) else None
 datas = [(icon_file, ".")] if icon_path else []
+
+# Language packs (langs/*.json) are data files loaded at runtime.
+langs_dir = proj("langs")
+if os.path.isdir(langs_dir):
+    datas += [(path, "langs") for path in glob.glob(os.path.join(langs_dir, "*.json"))]
 
 
 a = Analysis(

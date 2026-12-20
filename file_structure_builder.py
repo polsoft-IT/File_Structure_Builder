@@ -1,27 +1,19 @@
 """
 File Structure Builder
 polsoft.ITS — Sebastian Januchowski
-v1.4.0
+v1.5.0
 """
 
 import json
-import re
+import logging
 import subprocess
 import sys
-import xml.etree.ElementTree as ET
 from copy import deepcopy
 from pathlib import Path
 from typing import ClassVar
 
-try:
-    import yaml
-
-    _YAML_OK = True
-except ImportError:
-    _YAML_OK = False
-
 from PyQt6.QtCore import QObject, QSettings, QSize, Qt, QThread, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QFont, QIcon
+from PyQt6.QtGui import QAction, QBrush, QColor, QFont, QIcon
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -43,47 +35,55 @@ from PyQt6.QtWidgets import (
     QMessageBox,
     QProgressDialog,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QTabWidget,
     QTextEdit,
     QToolBar,
+    QToolButton,
     QTreeWidget,
     QTreeWidgetItem,
     QVBoxLayout,
     QWidget,
 )
 
-# ─── Constants ───────────────────────────────────────────────────────────────
+# ─── Shared core (GUI-agnostic) ──────────────────────────────────────────────
 
-FOLDER_ICON = "📁"
-FILE_ICON = "📄"
-NODE_FOLDER = "folder"
-NODE_FILE = "file"
+from fsb_core import (  # noqa: E402
+    COLLISION_ERROR,
+    COLLISION_FORCE,
+    COLLISION_MERGE,
+    COLLISION_SKIP,
+    FILE_ICON,
+    FOLDER_ICON,
+    __version__ as FSB_VERSION,
+    INVALID_NAME_CHARS,
+    NODE_FILE,
+    NODE_FOLDER,
+    VARIABLE_PATTERN,
+    WINDOWS_RESERVED_NAMES,
+    YAML_AVAILABLE,
+    CollisionError,
+    GenerationError,
+    apply_plan,
+    detect_format,
+    format_plan,
+    node_icon,
+    plan_generation,
+    read_structure,
+    run_post_actions,
+    scan_directory,
+    setup_logging,
+    validate_structure,
+    write_structure,
+)
 
-VARIABLE_PATTERN = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_]*)\s*\}\}")
+from fsb_i18n import DEFAULT_LANGUAGE, translator  # noqa: E402
 
+_YAML_OK = YAML_AVAILABLE
 
-def render_template(value: str, variables: dict[str, str]) -> str:
-    """Replace {{variable}} placeholders with supplied values."""
-    return VARIABLE_PATTERN.sub(
-        lambda match: variables.get(match.group(1), match.group(0)), value
-    )
+logger = logging.getLogger("fsb")
 
-
-def render_node(node: dict, variables: dict[str, str]) -> dict:
-    """Render names, descriptions, and file content in a node tree."""
-    rendered = dict(node)
-    for key in ("name", "desc", "content"):
-        if key in rendered:
-            rendered[key] = render_template(str(rendered[key]), variables)
-    rendered["children"] = [
-        render_node(child, variables) for child in node.get("children", [])
-    ]
-    return rendered
-
-
-def node_icon(ntype: str) -> str:
-    return FOLDER_ICON if ntype == NODE_FOLDER else FILE_ICON
 
 
 # ─── Add / Rename dialog ─────────────────────────────────────────────────────
@@ -133,33 +133,10 @@ class NodeDialog(QDialog):
         if not text.strip():
             ok_btn.setEnabled(False)
             self._warn.setText("Name cannot be empty.")
-        elif any(c in text for c in r'\/:*?"<>|'):
+        elif any(c in text for c in INVALID_NAME_CHARS):
             ok_btn.setEnabled(False)
             self._warn.setText('Invalid characters:  \\ / : * ? " < > |')
-        elif text.strip().upper() in (
-            "CON",
-            "PRN",
-            "AUX",
-            "NUL",
-            "COM1",
-            "COM2",
-            "COM3",
-            "COM4",
-            "COM5",
-            "COM6",
-            "COM7",
-            "COM8",
-            "COM9",
-            "LPT1",
-            "LPT2",
-            "LPT3",
-            "LPT4",
-            "LPT5",
-            "LPT6",
-            "LPT7",
-            "LPT8",
-            "LPT9",
-        ):
+        elif text.split(".")[0].strip().upper() in WINDOWS_RESERVED_NAMES:
             ok_btn.setEnabled(False)
             self._warn.setText("This name is reserved by the system.")
         elif text.endswith((" ", ".")):
@@ -269,6 +246,16 @@ class GenerationOptionsDialog(QDialog):
         layout.setSpacing(12)
         self.git_init = QCheckBox("Initialize a Git repository")
         layout.addWidget(self.git_init)
+        layout.addWidget(QLabel("If a file or folder already exists:"))
+        self.policy = QComboBox()
+        for label, value in (
+            ("Abort and change nothing (default)", COLLISION_ERROR),
+            ("Overwrite existing files", COLLISION_FORCE),
+            ("Skip existing entries", COLLISION_SKIP),
+            ("Merge into the existing tree", COLLISION_MERGE),
+        ):
+            self.policy.addItem(label, value)
+        layout.addWidget(self.policy)
         layout.addWidget(QLabel("Post-generation commands (one per line):"))
         self.commands = QTextEdit()
         self.commands.setPlaceholderText("pip install -r requirements.txt\nnpm install")
@@ -281,9 +268,14 @@ class GenerationOptionsDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
-    def values(self) -> tuple[bool, list[str]]:
+    def values(self) -> tuple[bool, list[str], str]:
         commands = [line.strip() for line in self.commands.toPlainText().splitlines()]
-        return self.git_init.isChecked(), [line for line in commands if line]
+        policy = self.policy.currentData() or COLLISION_ERROR
+        return (
+            self.git_init.isChecked(),
+            [line for line in commands if line],
+            policy,
+        )
 
 
 # ─── Node Appearance dialog ──────────────────────────────────────────────────
@@ -781,7 +773,7 @@ class TemplateManagerDialog(QDialog):
         else:
             keys.append(name)
             self._save_index(keys)
-        self._settings.setValue("version", "1.4.0")
+        self._settings.setValue("version", FSB_VERSION)
         self._settings.setValue(
             f"template:{name}", json.dumps(self._current_data, ensure_ascii=False)
         )
@@ -801,7 +793,7 @@ class TemplateManagerDialog(QDialog):
         raw = self._settings.value(f"template:{key}", "[]")
         version = self._settings.value("version", "1.0.0")
 
-        if version < "1.4.0":
+        if version < FSB_VERSION:
             reply = QMessageBox.question(
                 self,
                 "Outdated format",
@@ -877,6 +869,7 @@ class DiskCreationWorker(QObject):
         variables: dict[str, str] | None = None,
         git_init: bool = False,
         post_commands: list[str] | None = None,
+        policy: str = COLLISION_ERROR,
     ):
         super().__init__()
         self.nodes = nodes
@@ -884,57 +877,52 @@ class DiskCreationWorker(QObject):
         self.variables = variables or {}
         self.git_init = git_init
         self.post_commands = post_commands or []
+        self.policy = policy
         self.cancelled = False
+        self._total = 1
+        self._done = 0
 
     def run(self):
-        entries = []
-        self._collect_entries(self.nodes, self.root_path, entries)
         errors = []
-        total = len(entries)
-        for index, (node, path) in enumerate(entries, 1):
-            if self.cancelled:
-                break
-            try:
-                if node["type"] == NODE_FOLDER:
-                    path.mkdir(parents=True, exist_ok=True)
-                else:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    path.write_text(node.get("content", ""), encoding="utf-8")
-            except OSError as error:
-                errors.append(f"Error creating {path}: {error}")
-            self.progress.emit(int(index * 100 / total), str(path))
+        try:
+            plan = plan_generation(
+                self.nodes, self.root_path, self.variables, self.policy
+            )
+        except ValueError as error:
+            logger.error("Generation plan rejected: %s", error)
+            self.finished.emit([str(error)])
+            return
+        self._total = max(len(plan), 1)
+        self._done = 0
+        try:
+            apply_plan(
+                plan,
+                self.root_path,
+                self.policy,
+                progress=self._on_entry,
+                cancel=lambda: self.cancelled,
+            )
+        except CollisionError as error:
+            self.finished.emit([f"Collision detected: {error}"])
+            return
+        except GenerationError as error:
+            logger.error("Disk creation failed: %s", error)
+            self.finished.emit([str(error)])
+            return
         if not self.cancelled:
             try:
-                if self.git_init:
-                    subprocess.run(
-                        ["git", "init"],
-                        cwd=self.root_path,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
-                for command in self.post_commands:
-                    subprocess.run(
-                        command,
-                        cwd=self.root_path,
-                        shell=True,
-                        check=True,
-                        capture_output=True,
-                        text=True,
-                    )
+                run_post_actions(self.root_path, self.git_init, self.post_commands)
             except (OSError, subprocess.CalledProcessError) as error:
                 errors.append(f"Post-generation command failed: {error}")
+                logger.exception("Post-generation command failed")
         self.finished.emit(errors)
+
+    def _on_entry(self, path, kind, result):
+        self._done += 1
+        self.progress.emit(int(self._done * 100 / self._total), str(path))
 
     def cancel(self):
         self.cancelled = True
-
-    def _collect_entries(self, nodes: list[dict], parent: Path, entries: list):
-        for node in nodes:
-            rendered = render_node(node, self.variables)
-            path = parent / rendered["name"]
-            entries.append((rendered, path))
-            self._collect_entries(rendered.get("children", []), path, entries)
 
 
 # ─── About dialog ────────────────────────────────────────────────────────────
@@ -956,10 +944,16 @@ class AboutDialog(QDialog):
         header = QHBoxLayout()
         header.setSpacing(14)
 
-        mark = QLabel("FSB")
-        mark.setObjectName("aboutMark")
+        mark = QLabel()
         mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        mark.setFixedSize(68, 68)
+        mark.setFixedSize(72, 72)
+        logo = QIcon(str(Path(__file__).with_name("icon.ico"))).pixmap(QSize(72, 72))
+        if not logo.isNull():
+            mark.setObjectName("aboutLogo")
+            mark.setPixmap(logo)
+        else:
+            mark.setObjectName("aboutMark")
+            mark.setText("FSB")
         header.addWidget(mark)
 
         title_box = QVBoxLayout()
@@ -986,9 +980,9 @@ class AboutDialog(QDialog):
         details_layout.setContentsMargins(16, 14, 16, 14)
         details_layout.setHorizontalSpacing(28)
         details_layout.setVerticalSpacing(8)
-        details_layout.addRow("Version", QLabel("1.4.0"))
+        details_layout.addRow("Version", QLabel(FSB_VERSION))
         details_layout.addRow("Formats", QLabel("JSON  ·  TXT  ·  YAML  ·  XML  ·  BAT"))
-        details_layout.addRow("Shortcuts", QLabel("Ins  ·  F2  ·  Del  ·  Ctrl+↑/↓"))
+        details_layout.addRow("Shortcuts", QLabel("Ins  ·  F2  ·  Del  ·  Ctrl+E  ·  Ctrl+↑/↓"))
         root.addWidget(details)
 
         credits = QLabel(
@@ -1029,14 +1023,23 @@ class AboutDialog(QDialog):
 
 
 class FileStructureBuilder(QMainWindow):
+    #: Set in ``__init__``; kept here so helpers are safe on bare instances.
+    _settings = None
+
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("File Structure Builder — polsoft.ITS")
-        self.resize(1260, 640)
-        self.setMinimumSize(1040, 580)
         self._unsaved = False
         self._settings = QSettings("polsoft.ITS", "FileStructureBuilder")
+        # Translation layer: pick the saved language before building any UI.
+        self._i18n = translator()
+        self._i18n.set_language(
+            self._settings.value("language", DEFAULT_LANGUAGE), notify=False
+        )
+        self.setWindowTitle(self._t("File Structure Builder — polsoft.ITS"))
+        self.resize(1260, 640)
+        self.setMinimumSize(1040, 580)
         self._build_ui()
+        self._restore_window_state()
         self._history = []
         self._history_index = -1
         self._saved_history_index = 0
@@ -1044,12 +1047,77 @@ class FileStructureBuilder(QMainWindow):
         self._record_history()
         self._build_menubar()
         self._build_toolbar()
+        self._i18n.add_listener(self._retranslate)
         self._update_status()
         # Restore the last theme.
         saved_theme = self._settings.value("theme", "dark")
         self._apply_theme(saved_theme)
 
+    # ── Translation ───────────────────────────────────────────────────────────
+
+    def _t(self, text, **fmt):
+        """Translate an English source string for the active language."""
+        return self._i18n.t(text, **fmt)
+
+    def _set_language(self, code: str):
+        """Switch language, keep the choice, and refresh the window chrome."""
+        if not self._i18n.set_language(code):
+            return
+        self._settings.setValue("language", code)
+
+    def _retranslate(self):
+        """Rebuild the chrome (menu, toolbar, panel labels) in the new language."""
+        menubar = self.menuBar()
+        for action in list(menubar.actions()):
+            menubar.removeAction(action)
+            submenu = action.menu()
+            if submenu is not None:
+                submenu.setParent(None)
+                submenu.deleteLater()
+            else:
+                action.deleteLater()
+        for toolbar in self.findChildren(QToolBar):
+            self.removeToolBar(toolbar)
+            toolbar.deleteLater()
+        self._build_menubar()
+        self._build_toolbar()
+        self._retranslate_panels()
+        self._update_title()
+        self._update_status()
+
+    def _retranslate_panels(self):
+        self.left_panel.setTitle(self._t("File structure"))
+        self.mid_panel.setTitle(self._t("Preview (ASCII tree)"))
+        self.tree.setHeaderLabel(self._t("Nodes"))
+        self.search_edit.setPlaceholderText(
+            self._t("Filter nodes by name, description, or content")
+        )
+        self.quick_edit.setPlaceholderText(self._t("Quick name (Enter = add)"))
+        self.quick_combo.setItemText(0, self._t("📁  Folder"))
+        self.quick_combo.setItemText(1, self._t("📄  File"))
+        self.btn_add.setText(self._t("Add"))
+        self.tabs.setTabText(0, self._t("📄 File Content"))
+        self.tabs.setTabText(1, self._t("📓 Notepad"))
+        self.content_edit.setPlaceholderText(
+            self._t("Select a file to view or edit its content.")
+        )
+
     # ── Unsaved-changes tracking ──────────────────────────────────────────────
+
+    def _restore_window_state(self):
+        geometry = self._settings.value("window/geometry")
+        if geometry:
+            self.restoreGeometry(geometry)
+        state = self._settings.value("window/splitter")
+        if state:
+            self.splitter.restoreState(state)
+        # restoreState also restores the per-child collapsible flags; keep panes
+        # non-collapsible so the toolbar toggles behave predictably.
+        self.splitter.setChildrenCollapsible(False)
+
+    def _save_window_state(self):
+        self._settings.setValue("window/geometry", self.saveGeometry())
+        self._settings.setValue("window/splitter", self.splitter.saveState())
 
     def _mark_changed(self):
         self._unsaved = True
@@ -1116,12 +1184,17 @@ class FileStructureBuilder(QMainWindow):
 
     def _update_title(self):
         marker = " •" if self._unsaved else ""
-        self.setWindowTitle(f"File Structure Builder — polsoft.ITS{marker}")
+        self.setWindowTitle(self._t("File Structure Builder — polsoft.ITS") + marker)
 
     def _update_status(self):
         count = self._count_nodes()
         self.statusBar().showMessage(
-            f"Nodes: {count['total']}  (📁 {count['folders']}  📄 {count['files']})"
+            self._t(
+                "Nodes: {total}  (📁 {folders}  📄 {files})",
+                total=count["total"],
+                folders=count["folders"],
+                files=count["files"],
+            )
         )
 
     def _count_nodes(self, max_depth=50) -> dict:
@@ -1156,6 +1229,8 @@ class FileStructureBuilder(QMainWindow):
             if reply != QMessageBox.StandardButton.Yes:
                 event.ignore()
                 return
+        self._save_window_state()
+        self._i18n.remove_listener(self._retranslate)
         event.accept()
 
     # ── Menu bar ─────────────────────────────────────────────────────────────
@@ -1164,7 +1239,7 @@ class FileStructureBuilder(QMainWindow):
         mb = self.menuBar()
 
         def act(label, slot, tip="", shortcut=""):
-            a = QAction(label, self)
+            a = QAction(self._t(label), self)
             if tip:
                 a.setStatusTip(tip)
             if shortcut:
@@ -1173,9 +1248,9 @@ class FileStructureBuilder(QMainWindow):
             return a
 
         # File
-        m_file = mb.addMenu("&File")
+        m_file = mb.addMenu(self._t("&File"))
 
-        m_save = m_file.addMenu("💾 Save structure")
+        m_save = m_file.addMenu(self._t("💾 Save structure"))
         m_save.addAction(
             act("JSON (.json)", lambda: self._save("json"), "Save as JSON", "Ctrl+S")
         )
@@ -1192,12 +1267,12 @@ class FileStructureBuilder(QMainWindow):
                 "YAML (.yaml)",
                 lambda: self._save("yaml") if _YAML_OK else self._yaml_not_found(),
                 "Save as YAML",
-                "Ctrl+Y",
+                "Ctrl+Shift+Y",
             )
         )
         m_save.addAction(act("XML  (.xml)", lambda: self._save("xml"), "Save as XML"))
 
-        m_load = m_file.addMenu("📂 Load structure")
+        m_load = m_file.addMenu(self._t("📂 Load structure"))
         m_load.addAction(
             act("JSON (.json)", lambda: self._load("json"), "Load from JSON", "Ctrl+O")
         )
@@ -1218,6 +1293,14 @@ class FileStructureBuilder(QMainWindow):
         )
 
         m_file.addSeparator()
+        m_file.addAction(
+            act(
+                "🔍 Scan folder…",
+                self._scan_folder,
+                "Scan a real folder and load its file structure",
+                "Ctrl+Shift+S",
+            )
+        )
         m_file.addAction(
             act("🖥️ Export BAT", self._export_bat, "Save a .bat script", "Ctrl+B")
         )
@@ -1257,6 +1340,13 @@ class FileStructureBuilder(QMainWindow):
                 "Add a node from a JSON file",
             )
         )
+        m_file.addAction(
+            act(
+                "📝 Export structure as Markdown",
+                self._export_structure_markdown,
+                "Save the whole tree with descriptions as a .md file",
+            )
+        )
         m_file.addSeparator()
         m_file.addAction(
             act(
@@ -1270,7 +1360,7 @@ class FileStructureBuilder(QMainWindow):
         m_file.addAction(act("❌ Exit", self.close, "Close the application", "Alt+F4"))
 
         # Edit
-        m_edit = mb.addMenu("&Edit")
+        m_edit = mb.addMenu(self._t("&Edit"))
         self._undo_action = act("↶ Undo", self._undo, "Undo last change", "Ctrl+Z")
         self._redo_action = act("↷ Redo", self._redo, "Redo last change", "Ctrl+Y")
         m_edit.addAction(self._undo_action)
@@ -1286,13 +1376,21 @@ class FileStructureBuilder(QMainWindow):
         )
         m_edit.addAction(
             act(
+                "📝 Edit description",
+                lambda: self._edit_desc(),
+                "Add or edit the node description/tag used for AI hand-off",
+                "Ctrl+E",
+            )
+        )
+        m_edit.addAction(
+            act(
                 "📋 Duplicate node",
                 self._duplicate_node,
                 "Duplicate the selected node and its children",
                 "Ctrl+D",
             )
         )
-        copy_menu = m_edit.addMenu("📎 Copy")
+        copy_menu = m_edit.addMenu(self._t("📎 Copy"))
         copy_menu.addAction(
             act(
                 "Copy node path",
@@ -1306,6 +1404,13 @@ class FileStructureBuilder(QMainWindow):
                 "Copy node as JSON",
                 self._copy_selected_json,
                 "Copy the selected subtree as JSON",
+            )
+        )
+        copy_menu.addAction(
+            act(
+                "Copy structure for AI",
+                self._copy_structure_for_ai,
+                "Copy the whole tree with descriptions as plain text",
             )
         )
         copy_menu.addAction(
@@ -1325,13 +1430,13 @@ class FileStructureBuilder(QMainWindow):
         m_edit.addAction(
             act(
                 "🎨 Node color and icon",
-                self._edit_appearance,
+                lambda: self._edit_appearance(),
                 "Change the selected node's color and icon",
                 "Ctrl+Shift+A",
             )
         )
         m_edit.addSeparator()
-        m_sort = m_edit.addMenu("🔀 Sort tree")
+        m_sort = m_edit.addMenu(self._t("🔀 Sort tree"))
         m_sort.addAction(
             act(
                 "Type + name (entire tree)",
@@ -1354,7 +1459,7 @@ class FileStructureBuilder(QMainWindow):
         )
 
         # Actions
-        m_act = mb.addMenu("&Actions")
+        m_act = mb.addMenu(self._t("&Actions"))
         m_act.addAction(
             act(
                 "🔄 Refresh preview",
@@ -1391,28 +1496,32 @@ class FileStructureBuilder(QMainWindow):
                 "Show statistics for the current structure",
             )
         )
-        visibility_menu = m_act.addMenu("Visibility")
+        visibility_menu = m_act.addMenu(self._t("Visibility"))
         visibility_menu.addAction(
-            "Hide selected item", self._toggle_selected_visibility
+            self._t("Hide selected item"), self._toggle_selected_visibility
         )
         visibility_menu.addAction(
-            "Show all folders", lambda: self._set_nodes_visibility("folder", False)
+            self._t("Show all folders"),
+            lambda: self._set_nodes_visibility("folder", False),
         )
         visibility_menu.addAction(
-            "Hide all folders", lambda: self._set_nodes_visibility("folder", True)
+            self._t("Hide all folders"),
+            lambda: self._set_nodes_visibility("folder", True),
         )
         visibility_menu.addAction(
-            "Show all files", lambda: self._set_nodes_visibility("file", False)
+            self._t("Show all files"),
+            lambda: self._set_nodes_visibility("file", False),
         )
         visibility_menu.addAction(
-            "Hide all files", lambda: self._set_nodes_visibility("file", True)
+            self._t("Hide all files"),
+            lambda: self._set_nodes_visibility("file", True),
         )
         visibility_menu.addAction(
-            "Show everything", lambda: self._set_nodes_visibility(None, False)
+            self._t("Show everything"), lambda: self._set_nodes_visibility(None, False)
         )
 
         # Templates
-        m_tpl = mb.addMenu("&Templates")
+        m_tpl = mb.addMenu(self._t("&Templates"))
         m_tpl.addAction(
             act(
                 "📐 Template manager…",
@@ -1422,7 +1531,7 @@ class FileStructureBuilder(QMainWindow):
             )
         )
         m_tpl.addSeparator()
-        preset_menu = m_tpl.addMenu("Built-in presets")
+        preset_menu = m_tpl.addMenu(self._t("Built-in presets"))
         preset_labels = {
             "html": "HTML website",
             "flask": "Flask app",
@@ -1448,18 +1557,18 @@ class FileStructureBuilder(QMainWindow):
 
         for preset_key in sorted(PRESETS):
             preset_menu.addAction(
-                preset_labels.get(preset_key, preset_key),
+                self._t(preset_labels.get(preset_key, preset_key)),
                 lambda checked=False, key=preset_key: self._load_preset(key),
             )
         m_tpl.addSeparator()
-        self._m_tpl_load = m_tpl.addMenu("⚡ Quick load")
+        self._m_tpl_load = m_tpl.addMenu(self._t("⚡ Quick load"))
         self._m_tpl_load.aboutToShow.connect(self._populate_quick_load)
 
         # Widok
-        m_view = mb.addMenu("&View")
-        m_theme = m_view.addMenu("🎨 Theme")
-        self._act_dark = QAction("🌙  Dark", self, checkable=True)
-        self._act_light = QAction("☀️  Light", self, checkable=True)
+        m_view = mb.addMenu(self._t("&View"))
+        m_theme = m_view.addMenu(self._t("🎨 Theme"))
+        self._act_dark = QAction(self._t("🌙  Dark"), self, checkable=True)
+        self._act_light = QAction(self._t("☀️  Light"), self, checkable=True)
         self._act_dark.setChecked(True)
         self._act_dark.triggered.connect(lambda: self._apply_theme("dark"))
         self._act_light.triggered.connect(lambda: self._apply_theme("light"))
@@ -1468,9 +1577,36 @@ class FileStructureBuilder(QMainWindow):
         m_view.addAction(
             act("🔎 Find node", self._focus_search, "Filter the tree", "Ctrl+F")
         )
+        self._act_plain_txt = QAction(
+            self._t("🌿  Plain TXT tree"), self, checkable=True
+        )
+        self._act_plain_txt.setChecked(self._plain_txt())
+        self._act_plain_txt.setStatusTip(
+            "Preview and save TXT as a clean tree without icons or metadata"
+        )
+        self._act_plain_txt.triggered.connect(self._toggle_plain_txt)
+        m_view.addAction(self._act_plain_txt)
+
+        self._act_show_files = QAction(self._t("📄  Show files"), self, checkable=True)
+        self._act_show_files.setChecked(self._show_files())
+        self._act_show_files.setStatusTip(
+            "Show or hide file nodes to view folders only"
+        )
+        self._act_show_files.toggled.connect(self._toggle_files)
+        m_view.addAction(self._act_show_files)
+
+        # Languages — one entry per pack found in the langs/ folder.
+        m_lang = mb.addMenu(self._t("🌐 Languages"))
+        for pack in self._i18n.languages():
+            lang_action = QAction(pack.label(), self, checkable=True)
+            lang_action.setChecked(pack.code == self._i18n.current())
+            lang_action.triggered.connect(
+                lambda checked=False, code=pack.code: self._set_language(code)
+            )
+            m_lang.addAction(lang_action)
 
         # Pomoc
-        m_help = mb.addMenu("&Help")
+        m_help = mb.addMenu(self._t("&Help"))
         m_help.addAction(act("ℹ️ About", self._about))
 
     # ── Toolbar ───────────────────────────────────────────────────────────────
@@ -1482,38 +1618,75 @@ class FileStructureBuilder(QMainWindow):
         self.addToolBar(tb)
 
         def act(label, slot, tip=""):
-            a = QAction(label, self)
-            a.setToolTip(tip)
+            a = QAction(self._t(label), self)
+            a.setToolTip(self._t(tip))
             a.triggered.connect(slot)
             tb.addAction(a)
 
         act("➕ Add", self._add_node, "Ins — add node")
         act("✏️ Rename", self._rename_node, "F2 — rename node")
+        act("📝 Description", lambda: self._edit_desc(), "Ctrl+E — edit node description")
         act("🗑️ Delete", self._delete_node, "Del — delete node")
         tb.addSeparator()
         act("⬆️", self._move_up, "Ctrl+↑ — move up")
         act("⬇️", self._move_down, "Ctrl+↓ — move down")
         tb.addSeparator()
         act("🧹 Clear", self._clear, "Clear structure")
+        tb.addSeparator()
+        tb.addAction(self._act_show_files)
+
+        # Right-aligned toggles: one button per panel (left, middle, right).
+        tb.addSeparator()
+        spacer = QWidget()
+        spacer.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        tb.addWidget(spacer)
+
+        self.btn_left_panel = self._make_panel_toggle(
+            "🗂",
+            self._t("Show or hide the file structure panel"),
+            self.left_panel,
+            not self.left_panel.isHidden(),
+        )
+        self.btn_mid_panel = self._make_panel_toggle(
+            "👁",
+            self._t("Show or hide the preview panel"),
+            self.mid_panel,
+            not self.mid_panel.isHidden(),
+        )
+        self.btn_right_panel = self._make_panel_toggle(
+            "🗒",
+            self._t("Show or hide the content & notes panel"),
+            self.right_panel,
+            not self.right_panel.isHidden(),
+        )
+        tb.addWidget(self.btn_left_panel)
+        tb.addWidget(self.btn_mid_panel)
+        tb.addWidget(self.btn_right_panel)
 
     # ── UI ────────────────────────────────────────────────────────────────────
 
     def _build_ui(self):
         splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter = splitter
+        splitter.setChildrenCollapsible(False)
         self.setCentralWidget(splitter)
 
         # Left panel — file tree
-        left = QGroupBox("File structure")
+        left = QGroupBox(self._t("File structure"))
         lv = QVBoxLayout(left)
 
         self.search_edit = QLineEdit()
-        self.search_edit.setPlaceholderText("Filter nodes by name, description, or content")
+        self.search_edit.setPlaceholderText(
+            self._t("Filter nodes by name, description, or content")
+        )
         self.search_edit.setClearButtonEnabled(True)
         self.search_edit.textChanged.connect(self._filter_tree)
         lv.addWidget(self.search_edit)
 
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabel("Nodes")
+        self.tree.setHeaderLabel(self._t("Nodes"))
         self.tree.setSelectionMode(
             QAbstractItemView.SelectionMode.ExtendedSelection
         )
@@ -1533,11 +1706,12 @@ class FileStructureBuilder(QMainWindow):
         # Quick-add bar
         row = QHBoxLayout()
         self.quick_edit = QLineEdit()
-        self.quick_edit.setPlaceholderText("Quick name (Enter = add)")
+        self.quick_edit.setPlaceholderText(self._t("Quick name (Enter = add)"))
         self.quick_edit.returnPressed.connect(self._quick_add)
         self.quick_combo = QComboBox()
-        self.quick_combo.addItems(["📁  Folder", "📄  File"])
-        btn_add = QPushButton("Add")
+        self.quick_combo.addItems([self._t("📁  Folder"), self._t("📄  File")])
+        btn_add = QPushButton(self._t("Add"))
+        self.btn_add = btn_add
         btn_add.clicked.connect(self._quick_add)
         row.addWidget(self.quick_edit, stretch=3)
         row.addWidget(self.quick_combo, stretch=1)
@@ -1545,9 +1719,10 @@ class FileStructureBuilder(QMainWindow):
         lv.addLayout(row)
 
         splitter.addWidget(left)
+        self.left_panel = left
 
         # Middle panel — ASCII preview
-        mid = QGroupBox("Preview (ASCII tree)")
+        mid = QGroupBox(self._t("Preview (ASCII tree)"))
         mv = QVBoxLayout(mid)
         self.preview = QTextEdit()
         self.preview.setReadOnly(True)
@@ -1555,11 +1730,13 @@ class FileStructureBuilder(QMainWindow):
         mv.addWidget(self.preview)
 
         splitter.addWidget(mid)
+        self.mid_panel = mid
 
         # Right panel — details
         self._build_right_panel(splitter)
 
-        splitter.setSizes([520, 410, 370])
+        # The right panel starts hidden, so give its space to the other panes.
+        splitter.setSizes([560, 440, 0])
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 4)
         splitter.setStretchFactor(2, 4)
@@ -1586,9 +1763,19 @@ class FileStructureBuilder(QMainWindow):
         self.search_edit.selectAll()
 
     def _filter_tree(self, query: str):
-        needle = query.strip().casefold()
+        self._apply_tree_visibility(query)
 
-        def matches(item: QTreeWidgetItem) -> bool:
+    def _apply_tree_visibility(self, query: str | None = None):
+        """Hide nodes based on the search query and the files/folders toggle."""
+        if query is None:
+            query = self.search_edit.text()
+        needle = query.strip().casefold()
+        show_files = self._show_files()
+        theme = self._settings.value("theme", "dark")
+        highlight = QBrush(QColor("#3a4a22" if theme == "dark" else "#fff3c4"))
+        default_brush = QBrush()
+
+        def walk(item: QTreeWidgetItem) -> bool:
             data = self._item_data(item)
             values = (
                 data.get("name", ""),
@@ -1598,16 +1785,23 @@ class FileStructureBuilder(QMainWindow):
             own_match = not needle or any(
                 needle in str(value).casefold() for value in values
             )
+            name_match = bool(needle) and needle in str(
+                data.get("name", "")
+            ).casefold()
+            item.setBackground(0, highlight if name_match else default_brush)
             child_match = False
             for index in range(item.childCount()):
-                child_match = matches(item.child(index)) or child_match
-            item.setHidden(not (own_match or child_match))
+                child_match = walk(item.child(index)) or child_match
+            visible = own_match or child_match
+            if data.get("type") == NODE_FILE and not show_files:
+                visible = False
+            item.setHidden(not visible)
             if child_match and needle:
                 item.setExpanded(True)
             return own_match or child_match
 
         for index in range(self.tree.topLevelItemCount()):
-            matches(self.tree.topLevelItem(index))
+            walk(self.tree.topLevelItem(index))
 
     # ── Right panel (Notepad & Content) ───────────────────────────────────────
 
@@ -1615,6 +1809,7 @@ class FileStructureBuilder(QMainWindow):
         right_panel = QWidget()
         rp_layout = QVBoxLayout(right_panel)
         rp_layout.setContentsMargins(0, 0, 0, 0)
+        rp_layout.setSpacing(0)
 
         self.tabs = QTabWidget()
         self.tabs.setTabPosition(QTabWidget.TabPosition.North)
@@ -1625,18 +1820,36 @@ class FileStructureBuilder(QMainWindow):
         content_layout = QVBoxLayout(content_widget)
         content_layout.setContentsMargins(4, 8, 4, 4)
         self.content_edit = QTextEdit()
-        self.content_edit.setPlaceholderText("Select a file to view or edit its content.")
+        self.content_edit.setPlaceholderText(
+            self._t("Select a file to view or edit its content.")
+        )
         self.content_edit.setFont(QFont("Consolas", 10))
         self.content_edit.textChanged.connect(self._content_changed)
         content_layout.addWidget(self.content_edit)
-        self.tabs.addTab(content_widget, "📄 File Content")
+        self.tabs.addTab(content_widget, self._t("📄 File Content"))
 
         # Notepad tab
-        notepad_widget = self._build_notepad_widget()
-        self.tabs.addTab(notepad_widget, "📓 Notepad")
+        self.tabs.addTab(self._build_notepad_widget(), self._t("📓 Notepad"))
 
         rp_layout.addWidget(self.tabs)
+
         parent_splitter.addWidget(right_panel)
+        self.right_panel = right_panel
+        # Hidden on startup; the toolbar button shows it.
+        right_panel.setVisible(False)
+
+    def _toggle_panel(self, widget: QWidget, visible: bool):
+        """Show or hide a splitter panel; QSplitter collapses hidden panes."""
+        widget.setVisible(visible)
+
+    def _make_panel_toggle(self, label, tip, panel, visible):
+        btn = QToolButton()
+        btn.setText(label)
+        btn.setCheckable(True)
+        btn.setChecked(visible)
+        btn.setToolTip(tip)
+        btn.toggled.connect(lambda checked, w=panel: self._toggle_panel(w, checked))
+        return btn
 
     def _build_notepad_widget(self) -> QWidget:
         notepad_widget = QWidget()
@@ -1835,15 +2048,13 @@ class FileStructureBuilder(QMainWindow):
             for tab in tabs:
                 ed = self._notepad_make_editor()
                 ed.setPlainText(tab.get("text", ""))
-                self.notepad_tabs.addTab(ed, tab.get("name", "Notatka"))
+                self.notepad_tabs.addTab(ed, tab.get("name", "Notes"))
         except (json.JSONDecodeError, TypeError, AttributeError):
             return
 
     def _notepad_save(self):
         """Save all tabs to a single TXT file."""
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save notes", "notes.txt", "Text file (*.txt)"
-        )
+        path = self._ask_save("Save notes", "notes.txt", "Text file (*.txt)")
         if not path:
             return
         lines = []
@@ -1855,15 +2066,13 @@ class FileStructureBuilder(QMainWindow):
         try:
             with open(path, "w", encoding="utf-8") as f:
                 f.write("\n".join(lines))
-            self.statusBar().showMessage(f"Notatki zapisane: {path}")
+            self.statusBar().showMessage(f"Notes saved: {path}")
         except (OSError, UnicodeError) as error:
             QMessageBox.critical(self, "Error", str(error))
 
     def _notepad_load(self):
         """Load a TXT file into a new tab."""
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Load notes", "", "Text file (*.txt *.md);;All files (*)"
-        )
+        path = self._ask_open("Load notes", "Text file (*.txt *.md);;All files (*)")
         if not path:
             return
         try:
@@ -1874,7 +2083,7 @@ class FileStructureBuilder(QMainWindow):
             idx = self.notepad_tabs.addTab(ed, name)
             self.notepad_tabs.setCurrentIndex(idx)
             self._notepad_autosave()
-            self.statusBar().showMessage(f"Wczytano notatki: {path}")
+            self.statusBar().showMessage(f"Notes loaded: {path}")
         except (OSError, UnicodeError) as error:
             QMessageBox.critical(self, "Error", str(error))
 
@@ -2172,9 +2381,7 @@ class FileStructureBuilder(QMainWindow):
         if not item:
             QMessageBox.information(self, "Info", "Select a node first.")
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export node", "node.json", "JSON (*.json)"
-        )
+        path = self._ask_save("Export node", "node.json", "JSON (*.json)")
         if not path:
             return
         try:
@@ -2189,9 +2396,7 @@ class FileStructureBuilder(QMainWindow):
         if not items:
             QMessageBox.information(self, "Info", "Select at least one node.")
             return
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export nodes", "nodes.json", "JSON (*.json)"
-        )
+        path = self._ask_save("Export nodes", "nodes.json", "JSON (*.json)")
         if not path:
             return
         data = [self._tree_to_dict(item) for item in items]
@@ -2203,9 +2408,7 @@ class FileStructureBuilder(QMainWindow):
         self.statusBar().showMessage(f"Exported {len(data)} nodes: {path}", 3000)
 
     def _import_node_json(self):
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Import node", "", "JSON (*.json);;All files (*)"
-        )
+        path = self._ask_open("Import node", "JSON (*.json);;All files (*)")
         if not path:
             return
         try:
@@ -2409,7 +2612,28 @@ class FileStructureBuilder(QMainWindow):
 
     # ── Preview ───────────────────────────────────────────────────────────────
 
-    def _refresh_preview(self):
+    def _plain_txt(self) -> bool:
+        if self._settings is None:
+            return False
+        return bool(self._settings.value("plain_txt", False, type=bool))
+
+    def _toggle_plain_txt(self, checked: bool):
+        self._settings.setValue("plain_txt", checked)
+        self._refresh_preview()
+
+    def _show_files(self) -> bool:
+        if self._settings is None:
+            return True
+        return bool(self._settings.value("show_files", True, type=bool))
+
+    def _toggle_files(self, checked: bool):
+        self._settings.setValue("show_files", checked)
+        self._apply_tree_visibility()
+
+    def _structure_text(self, plain: bool | None = None) -> str:
+        """Return the current structure as an ASCII tree (with descriptions)."""
+        if plain is None:
+            plain = self._plain_txt()
         lines = []
 
         def walk(item: QTreeWidgetItem, prefix: str, last: bool):
@@ -2418,8 +2642,12 @@ class FileStructureBuilder(QMainWindow):
             ntype = d.get("type", NODE_FILE)
             desc = d.get("desc", "")
             conn = "└── " if last else "├── "
-            suffix = f"  # {desc}" if desc else ""
-            lines.append(f"{prefix}{conn}{node_icon(ntype)} {name}{suffix}")
+            if plain:
+                label = name
+            else:
+                suffix = f"  # {desc}" if desc else ""
+                label = f"{node_icon(ntype)} {name}{suffix}"
+            lines.append(f"{prefix}{conn}{label}")
             child_prefix = prefix + ("    " if last else "│   ")
             count = item.childCount()
             for i in range(count):
@@ -2429,7 +2657,61 @@ class FileStructureBuilder(QMainWindow):
         for i in range(n):
             walk(self.tree.topLevelItem(i), "", i == n - 1)
 
-        self.preview.setPlainText("\n".join(lines))
+        return "\n".join(lines)
+
+    def _refresh_preview(self):
+        self.preview.setPlainText(self._structure_text())
+
+    def _copy_structure_for_ai(self):
+        """Copy the whole tree, with descriptions, as plain text for AI prompts."""
+        text = self._structure_text(plain=False)
+        if not text:
+            self.statusBar().showMessage("Nothing to copy — the structure is empty.")
+            return
+        QApplication.clipboard().setText(text)
+        self.statusBar().showMessage(
+            "Copied the structure with descriptions to the clipboard.", 4000
+        )
+
+    def _export_structure_markdown(self):
+        """Save the whole tree, with descriptions, as a Markdown file."""
+        text = self._structure_text(plain=False)
+        if not text:
+            QMessageBox.information(self, "Info", "The structure is empty.")
+            return
+        path = self._ask_save(
+            "Export structure as Markdown", "structure.md", "Markdown (*.md)"
+        )
+        if not path:
+            return
+        content = f"# File structure\n\n```\n{text}\n```\n"
+        try:
+            Path(path).write_text(content, encoding="utf-8")
+        except OSError as error:
+            QMessageBox.critical(self, "Export error", str(error))
+            return
+        self.statusBar().showMessage(f"Exported to: {path}", 4000)
+
+    # ── File dialogs (remember the last directory) ────────────────────────────
+
+    def _last_dir(self) -> str:
+        return str(self._settings.value("last_dir", "") or "")
+
+    def _remember_dir(self, path: str) -> None:
+        if path:
+            self._settings.setValue("last_dir", str(Path(path).parent))
+
+    def _ask_save(self, title: str, default_name: str, filters: str) -> str:
+        start = self._last_dir()
+        initial = str(Path(start) / default_name) if start else default_name
+        path, _ = QFileDialog.getSaveFileName(self, title, initial, filters)
+        self._remember_dir(path)
+        return path
+
+    def _ask_open(self, title: str, filters: str) -> str:
+        path, _ = QFileDialog.getOpenFileName(self, title, self._last_dir(), filters)
+        self._remember_dir(path)
+        return path
 
     # ── Save / Load ───────────────────────────────────────────────────────────
 
@@ -2451,9 +2733,7 @@ class FileStructureBuilder(QMainWindow):
             )
             return
         ext = "yaml" if fmt == "yaml" else fmt
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Save structure", f"structure.{ext}", self._FILTERS[fmt]
-        )
+        path = self._ask_save("Save structure", f"structure.{ext}", self._FILTERS[fmt])
         if not path:
             return
         data = [
@@ -2470,30 +2750,7 @@ class FileStructureBuilder(QMainWindow):
 
     def _validate_data_structure(self, data: list) -> bool:
         """Recursively validate structure data loaded from a file."""
-        if not isinstance(data, list):
-            return False
-        for item in data:
-            if not isinstance(item, dict):
-                return False
-            if not all(k in item for k in ("name", "type")):
-                return False
-            if item.get("type") not in (NODE_FOLDER, NODE_FILE):
-                return False
-            name = item["name"]
-            if (
-                not name.strip()
-                or name in (".", "..")
-                or Path(name).is_absolute()
-                or any(separator in name for separator in ("/", "\\", ":"))
-            ):
-                return False
-            if item["type"] == NODE_FILE and item.get("children"):
-                return False
-            if "children" in item and (not isinstance(
-                item["children"], list
-            ) or not self._validate_data_structure(item["children"])):
-                return False
-        return True
+        return validate_structure(data)
 
     def _load(self, fmt: str):
         if self._unsaved:
@@ -2513,7 +2770,7 @@ class FileStructureBuilder(QMainWindow):
             )
             return
         flt = self._FILTERS.get(fmt, "All files (*)")
-        path, _ = QFileDialog.getOpenFileName(self, "Load structure", "", flt)
+        path = self._ask_open("Load structure", flt)
         if not path:
             return
         detected = self._detect_fmt(path)
@@ -2539,7 +2796,40 @@ class FileStructureBuilder(QMainWindow):
         self._mark_saved()
         self._refresh_preview()
         self._update_status()
-        self.statusBar().showMessage(f"Wczytano: {path}")
+        self.statusBar().showMessage(f"Loaded: {path}")
+
+    def _scan_folder(self):
+        if self._unsaved:
+            reply = QMessageBox.question(
+                self,
+                "Unsaved changes",
+                "You have unsaved changes. Scanning a folder will discard them. Continue?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
+        directory = QFileDialog.getExistingDirectory(
+            self, "Scan folder", self._last_dir()
+        )
+        if not directory:
+            return
+        try:
+            data = scan_directory(directory)
+        except OSError as error:
+            QMessageBox.critical(self, "Scan error", str(error))
+            return
+        self.tree.clear()
+        for node in data:
+            self.tree.addTopLevelItem(self._dict_to_item(node))
+        self.tree.expandAll()
+        self._reset_history()
+        self._mark_saved()
+        self._apply_tree_visibility()
+        self._refresh_preview()
+        self._update_status()
+        self.statusBar().showMessage(f"Scanned: {directory}")
 
     # ── Serialization helpers ─────────────────────────────────────────────────
 
@@ -2576,167 +2866,14 @@ class FileStructureBuilder(QMainWindow):
 
     @staticmethod
     def _detect_fmt(path: str) -> str:
-        ext = Path(path).suffix.lower()
-        return {
-            ".json": "json",
-            ".txt": "txt",
-            ".yaml": "yaml",
-            ".yml": "yaml",
-            ".xml": "xml",
-        }.get(ext, "json")
+        return detect_format(path)
 
     def _write_fmt(self, path: str, data: list, fmt: str):
-        if fmt == "json":
-            with open(path, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-
-        elif fmt == "txt":
-            lines: list[str] = []
-
-            def _w(node, depth):
-                icon = node_icon(node["type"])
-                name = node["name"]
-
-                meta_str = ""
-                if node.get("desc"):
-                    meta_str += f"  # {node['desc']}"
-
-                suffix_parts = []
-                if node.get("color"):
-                    suffix_parts.append(f"[color={node['color']}]")
-                if node.get("icon"):
-                    suffix_parts.append(f"[icon={node['icon']}]")
-
-                if suffix_parts:
-                    meta_str += " " + " ".join(suffix_parts)
-
-                lines.append(f"{'  ' * depth}{icon} {name}{meta_str}")
-                for c in node.get("children", []):
-                    _w(c, depth + 1)
-
-            for node in data:
-                _w(node, 0)
-            with open(path, "w", encoding="utf-8") as f:
-                f.write("\n".join(lines) + "\n")
-
-        elif fmt == "yaml":
-            with open(path, "w", encoding="utf-8") as f:
-                yaml.dump(
-                    data,
-                    f,
-                    allow_unicode=True,
-                    default_flow_style=False,
-                    sort_keys=False,
-                )
-
-        elif fmt == "xml":
-            root_el = ET.Element("structure")
-
-            def _w(node, parent):
-                tag = "folder" if node["type"] == NODE_FOLDER else "file"
-                attrs = {"name": node["name"]}
-                if node.get("desc"):
-                    attrs["desc"] = node["desc"]
-                el = ET.SubElement(parent, tag, **attrs)
-                if node.get("content"):
-                    ET.SubElement(el, "content").text = node["content"]
-                for c in node.get("children", []):
-                    _w(c, el)
-
-            for node in data:
-                _w(node, root_el)
-            tree_xml = ET.ElementTree(root_el)
-            ET.indent(tree_xml, space="  ")
-            tree_xml.write(path, encoding="utf-8", xml_declaration=True)
+        plain = fmt == "txt" and self._plain_txt()
+        write_structure(path, data, fmt, plain=plain)
 
     def _read_fmt(self, path: str, fmt: str) -> list:
-        if fmt == "json":
-            with open(path, encoding="utf-8") as f:
-                return json.load(f)
-
-        elif fmt == "txt":
-            lines = Path(path).read_text(encoding="utf-8").splitlines()
-            root_nodes: list = []
-            stack: list = []  # stack of (depth, node_dict)
-
-            for line in lines:
-                if not line.strip():
-                    continue
-
-                raw_line = line.rstrip()
-                depth = len(raw_line) - len(raw_line.lstrip(" "))
-                depth = depth // 2 if depth > 0 else 0
-                content = raw_line.strip()
-
-                parts = content.split("  # ", 1)
-                name_part = parts[0]
-                meta_part = parts[1] if len(parts) > 1 else ""
-
-                if name_part.startswith(FOLDER_ICON):
-                    ntype = NODE_FOLDER
-                    name = name_part[len(FOLDER_ICON) :].strip()
-                elif name_part.startswith(FILE_ICON):
-                    ntype = NODE_FILE
-                    name = name_part[len(FILE_ICON) :].strip()
-                else:
-                    ntype = NODE_FILE
-                    name = name_part
-
-                desc = meta_part
-                color_match = re.search(r"\s*\[color=(.+?)\]", desc)
-                color = color_match.group(1) if color_match else ""
-                if color_match:
-                    desc = desc.replace(color_match.group(0), "")
-
-                icon_match = re.search(r"\s*\[icon=(.+?)\]", desc)
-                icon = icon_match.group(1) if icon_match else ""
-                if icon_match:
-                    desc = desc.replace(icon_match.group(0), "")
-
-                node = {"name": name.strip(), "type": ntype}
-                if desc.strip():
-                    node["desc"] = desc.strip()
-                if color:
-                    node["color"] = color
-                if icon:
-                    node["icon"] = icon
-
-                while stack and stack[-1][0] >= depth:
-                    stack.pop()
-
-                if stack:
-                    parent_node = stack[-1][1]
-                    parent_node.setdefault("children", []).append(node)
-                else:
-                    root_nodes.append(node)
-
-                stack.append((depth, node))
-            return root_nodes
-
-        elif fmt == "yaml":
-            with open(path, encoding="utf-8") as f:
-                return yaml.safe_load(f) or []
-
-        elif fmt == "xml":
-            root_el = ET.parse(path).getroot()
-
-            def _r(el) -> dict:
-                ntype = NODE_FOLDER if el.tag == "folder" else NODE_FILE
-                node: dict = {"name": el.get("name", ""), "type": ntype}
-                desc = el.get("desc", "")
-                if desc:
-                    node["desc"] = desc
-                content = el.find("content")
-                if content is not None and content.text:
-                    node["content"] = content.text
-                children = [_r(c) for c in el if c.tag in ("folder", "file")]
-                if children:
-                    node["children"] = children
-                return node
-
-            return [_r(c) for c in root_el]
-
-        raise ValueError(f"Unknown format: {fmt}")
+        return read_structure(path, fmt)
 
     # ── Create on disk ────────────────────────────────────────────────────────
 
@@ -2799,10 +2936,10 @@ class FileStructureBuilder(QMainWindow):
         options = GenerationOptionsDialog(self)
         if options.exec() != QDialog.DialogCode.Accepted:
             return
-        git_init, post_commands = options.values()
+        git_init, post_commands, policy = options.values()
         self._disk_thread = QThread(self)
         self._disk_worker = DiskCreationWorker(
-            nodes, Path(path), values, git_init, post_commands
+            nodes, Path(path), values, git_init, post_commands, policy
         )
         self._disk_worker.moveToThread(self._disk_thread)
         self._disk_thread.started.connect(self._disk_worker.run)
@@ -2917,8 +3054,6 @@ class FileStructureBuilder(QMainWindow):
             QMessageBox.information(self, "Info", "Select a node first.")
 
     def _show_generation_plan(self, nodes: list[dict]):
-        from fsb_cli import iter_paths, render_node
-
         variables = sorted(
             {name for node in nodes for name in self._node_variables(node)}
         )
@@ -2930,11 +3065,12 @@ class FileStructureBuilder(QMainWindow):
             values = dialog.values()
         preview = QTextEdit()
         preview.setReadOnly(True)
-        rendered = [render_node(node, values) for node in nodes]
-        lines = []
-        for node in rendered:
-            for path, kind in iter_paths(node, Path("<output>")):
-                lines.append(f"{kind}: {path}")
+        root = Path("<output>")
+        try:
+            plan = plan_generation(nodes, root, values, COLLISION_ERROR)
+            lines = format_plan(plan, root)
+        except ValueError as error:
+            lines = [f"Cannot plan generation: {error}"]
         preview.setPlainText("\n".join(lines) or "(empty structure)")
         dialog = QDialog(self)
         dialog.setWindowTitle("Generation plan")
@@ -2965,24 +3101,29 @@ class FileStructureBuilder(QMainWindow):
     # ── Export BAT ────────────────────────────────────────────────────────────
 
     def _export_bat(self):
-        path, _ = QFileDialog.getSaveFileName(
-            self, "Export BAT", "create_structure.bat", "Batch script (*.bat)"
+        path = self._ask_save(
+            "Export BAT", "create_structure.bat", "Batch script (*.bat)"
         )
         if not path:
             return
 
         lines = ["@echo off", "setlocal"]
 
+        def esc(name: str) -> str:
+            # In batch files '%' always expands, even inside double quotes.
+            return name.replace("%", "%%")
+
         def walk(item, current_path=""):
             d = self._item_data(item)
-            name = d["name"]
+            name = esc(d["name"])
             new_path = f"{current_path}\\{name}" if current_path else name
             if d["type"] == NODE_FOLDER:
-                lines.append(f'md "{new_path}"')
+                # 'if not exist' avoids the "already exists" prompt of 'md'.
+                lines.append(f'if not exist "{new_path}" md "{new_path}"')
                 for i in range(item.childCount()):
                     walk(item.child(i), new_path)
             else:
-                lines.append(f'echo. > "{new_path}"')
+                lines.append(f'if not exist "{new_path}" echo. > "{new_path}"')
 
         for i in range(self.tree.topLevelItemCount()):
             walk(self.tree.topLevelItem(i))
@@ -2994,7 +3135,7 @@ class FileStructureBuilder(QMainWindow):
         try:
             with open(path, "w", encoding="cp852", errors="ignore") as f:
                 f.write("\n".join(lines))
-            self.statusBar().showMessage(f"Wyeksportowano do: {path}", 5000)
+            self.statusBar().showMessage(f"Exported to: {path}", 5000)
         except (OSError, UnicodeError) as error:
             QMessageBox.critical(
                 self, "Export error", f"Could not save the .bat file:\n{error}"
@@ -3208,9 +3349,33 @@ class FileStructureBuilder(QMainWindow):
 
 # ─── Entry point ─────────────────────────────────────────────────────────────
 
+
+def _install_excepthook():
+    """Log uncaught exceptions and surface them to the user."""
+
+    def hook(exc_type, exc_value, exc_tb):
+        if issubclass(exc_type, KeyboardInterrupt):
+            sys.__excepthook__(exc_type, exc_value, exc_tb)
+            return
+        logger.error(
+            "Unhandled exception", exc_info=(exc_type, exc_value, exc_tb)
+        )
+        QMessageBox.critical(
+            None,
+            "Unexpected error",
+            f"{exc_type.__name__}: {exc_value}\n\nSee the log file for details.",
+        )
+
+    sys.excepthook = hook
+
+
 if __name__ == "__main__":
+    setup_logging()
+    logger.info("File Structure Builder %s starting", FSB_VERSION)
+
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
+    _install_excepthook()
 
     icon_path = Path(__file__).with_name("icon.ico")
     if icon_path.is_file():
@@ -3220,4 +3385,6 @@ if __name__ == "__main__":
     if icon_path.is_file():
         win.setWindowIcon(QIcon(str(icon_path)))
     win.show()
-    sys.exit(app.exec())
+    exit_code = app.exec()
+    logger.info("File Structure Builder stopped (code %s)", exit_code)
+    sys.exit(exit_code)

@@ -2,16 +2,41 @@
 
 import argparse
 import json
-import subprocess
 import sys
+from datetime import date
 from pathlib import Path
 
-from file_structure_builder import (
+from fsb_core import (
+    COLLISION_POLICIES,
     NODE_FILE,
     NODE_FOLDER,
     VARIABLE_PATTERN,
+    CollisionError,
+    GenerationError,
+    detect_format,
+    format_plan,
+    generate_structure,
+    iter_paths,
+    parse_structure_text,
+    read_structure,
     render_node,
+    resolve_policy,
 )
+
+try:  # pragma: no cover - depends on the environment
+    import yaml
+
+    _YAML_ERRORS: tuple = (yaml.YAMLError,)
+except ImportError:  # pragma: no cover
+    _YAML_ERRORS = ()
+
+#: Exit codes used by the CLI (0 success, non-zero for validation/I-O errors).
+EXIT_OK = 0
+EXIT_ERROR = 1
+EXIT_USAGE = 2
+EXIT_VALIDATION = 3
+EXIT_COLLISION = 4
+EXIT_IO = 5
 
 PRESETS = {
     "html": [{
@@ -281,35 +306,71 @@ PRESETS = {
 }
 
 
+def load_structure_file(path: Path, fmt: str = "auto") -> list:
+    """Load a structure from *path* using an explicit or detected format."""
+    path = Path(path)
+    if fmt in (None, "", "auto"):
+        fmt = detect_format(str(path))
+    return read_structure(str(path), fmt)
+
+
+def load_structure_source(source, fmt: str = "auto") -> list:
+    """Load a structure from a file path, or from stdin when *source* is "-"."""
+    if str(source) == "-":
+        return parse_structure_text(sys.stdin.read(), fmt)
+    return load_structure_file(source, fmt)
+
+
+def default_variables() -> dict[str, str]:
+    """Return the built-in variable values (only ``year`` has a default)."""
+    return {"year": str(date.today().year)}
+
+
 def generate(template_path: Path, output_path: Path, variables: dict[str, str],
              git_init: bool = False, post_commands: list[str] | None = None,
-             dry_run: bool = False, force: bool = False) -> int:
-    data = json.loads(template_path.read_text(encoding="utf-8"))
+             dry_run: bool = False, force: bool = False, *,
+             policy: str | None = None, skip: bool = False, merge: bool = False,
+             fmt: str = "auto"):
+    data = load_structure_source(template_path, fmt)
     if not isinstance(data, list):
         raise ValueError("The template root must be a list of nodes.")
-    return generate_data(data, output_path, variables, git_init, post_commands, dry_run, force)
+    return generate_data(data, output_path, variables, git_init, post_commands,
+                         dry_run, force, policy=policy, skip=skip, merge=merge)
 
 
 def generate_data(data: list[dict], output_path: Path, variables: dict[str, str],
-                 git_init: bool = False, post_commands: list[str] | None = None,
-                 dry_run: bool = False, force: bool = False) -> int:
+                  git_init: bool = False, post_commands: list[str] | None = None,
+                  dry_run: bool = False, force: bool = False, *,
+                  policy: str | None = None, skip: bool = False,
+                  merge: bool = False):
+    """Generate *data* under *output_path* and return a ``GenerationResult``.
+
+    ``force``/``skip``/``merge`` are convenience flags that map onto the single
+    collision ``policy`` (which takes precedence when given).
+    """
+    if policy is None:
+        policy = resolve_policy(force=force, skip=skip, merge=merge)
+    if policy not in COLLISION_POLICIES:
+        raise ValueError(f"Unknown collision policy: {policy!r}")
     missing = sorted(find_variables(data) - variables.keys())
     if missing:
         raise ValueError("Missing template variables: " + ", ".join(missing))
-    rendered = [render_node(node, variables) for node in data]
+    validate_nodes(data)
+    return generate_structure(
+        data, output_path, variables,
+        policy=policy, dry_run=dry_run,
+        git_init=git_init, post_commands=post_commands,
+    )
+
+
+def print_plan(result, output_path: Path, dry_run: bool) -> None:
+    """Print the per-path plan (dry-run) or the run summary."""
     if dry_run:
-        for node in rendered:
-            for path, kind in iter_paths(node, output_path):
-                print(f"{kind}: {path}")
-        return len(rendered)
-    if output_path.exists() and any(output_path.iterdir()) and not force:
-        raise FileExistsError(
-            f"Output directory is not empty: {output_path}. Use --force to continue."
-        )
-    for node in rendered:
-        write_node(node, output_path)
-    run_post_actions(output_path, git_init, post_commands or [])
-    return len(rendered)
+        for line in format_plan(result.plan, output_path):
+            print(line)
+        print(f"Dry run — nothing was written. {result.summary()}")
+    else:
+        print(result.summary())
 
 
 def validate_data(data: list[dict], variables: dict[str, str] | None = None) -> None:
@@ -353,31 +414,6 @@ def find_variables(nodes: list[dict]) -> set[str]:
     return variables
 
 
-def safe_child_path(parent: Path, name: str) -> Path:
-    """Return a child path when name is a single safe path component."""
-    if not name or name in (".", ".."):
-        raise ValueError("Node names must be non-empty and cannot be '.' or '..'.")
-    if Path(name).is_absolute() or "/" in name or "\\" in name or ":" in name:
-        raise ValueError(f"Unsafe node path: {name!r}")
-    return parent / name
-
-
-def iter_paths(node: dict, parent: Path):
-    path = safe_child_path(parent, node["name"])
-    kind = "DIR" if node.get("type") == NODE_FOLDER else "FILE"
-    yield path, kind
-    for child in node.get("children", []):
-        yield from iter_paths(child, path)
-
-
-def run_post_actions(output_path: Path, git_init: bool, post_commands: list[str]) -> None:
-    output_path.mkdir(parents=True, exist_ok=True)
-    if git_init:
-        subprocess.run(["git", "init"], cwd=output_path, check=True)
-    for command in post_commands:
-        subprocess.run(command, cwd=output_path, shell=True, check=True)
-
-
 def load_variables(path: Path) -> dict[str, str]:
     """Load template variables from a JSON object."""
     data = json.loads(path.read_text(encoding="utf-8"))
@@ -386,105 +422,164 @@ def load_variables(path: Path) -> dict[str, str]:
     return {str(name): str(value) for name, value in data.items()}
 
 
-def write_node(node: dict, parent: Path) -> None:
-    path = safe_child_path(parent, node["name"])
-    if node.get("type") == NODE_FOLDER:
-        path.mkdir(parents=True, exist_ok=True)
-    else:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(node.get("content", ""), encoding="utf-8")
-    for child in node.get("children", []):
-        write_node(child, path)
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate a project from a JSON template.")
-    subparsers = parser.add_subparsers(dest="command", required=True)
-    generate_parser = subparsers.add_parser("generate", help="Generate a project")
-    source = generate_parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("--template", type=Path)
-    source.add_argument("--preset", choices=sorted(PRESETS))
-    generate_parser.add_argument("--output", required=True, type=Path)
-    generate_parser.add_argument(
-        "--set", dest="variables", action="append", default=[], metavar="NAME=VALUE",
-        help="Set a template variable; may be repeated.",
+def _add_source_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument(
+        "--template", type=Path, metavar="FILE",
+        help="Structure file (JSON/YAML/XML/text tree), or '-' for stdin.",
     )
-    validate_parser = subparsers.add_parser("validate", help="Validate a template without generating files")
-    validate_source = validate_parser.add_mutually_exclusive_group(required=True)
-    validate_source.add_argument("--template", type=Path)
-    validate_source.add_argument("--preset", choices=sorted(PRESETS))
-    validate_parser.add_argument("--set", dest="validate_variables", action="append", default=[], metavar="NAME=VALUE")
-    validate_parser.add_argument("--variables-file", type=Path, metavar="FILE")
-    generate_parser.add_argument(
+    group.add_argument("--preset", choices=sorted(PRESETS))
+    parser.add_argument(
+        "--input-format", dest="input_format", default="auto",
+        choices=("auto", "json", "yaml", "xml", "txt"),
+        help="Input format (default: auto).",
+    )
+
+
+def _add_variable_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--set", dest="assignments", action="append", default=[],
+        metavar="NAME=VALUE", help="Set a template variable; may be repeated.",
+    )
+    parser.add_argument(
         "--variables-file", type=Path, metavar="FILE",
         help="Load template variables from a JSON object.",
     )
-    generate_parser.add_argument("--git-init", action="store_true", help="Run git init in the output directory.")
-    generate_parser.add_argument("--dry-run", action="store_true", help="Print planned paths without creating files.")
-    generate_parser.add_argument("--force", action="store_true", help="Allow generation in a non-empty output directory.")
-    generate_parser.add_argument(
-        "--post", dest="post_commands", action="append", default=[], metavar="COMMAND",
-        help="Run a command after generation; may be repeated.",
+    parser.add_argument("--project-name", metavar="NAME", help="Value for {{project_name}}.")
+    parser.add_argument("--author", metavar="NAME", help="Value for {{author}}.")
+    parser.add_argument("--license", metavar="NAME", help="Value for {{license}}.")
+    parser.add_argument("--year", metavar="YYYY", help="Value for {{year}}.")
+
+
+def _add_policy_arguments(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument(
+        "--force", "--overwrite", dest="force", action="store_true",
+        help="Overwrite existing files (collision policy: force).",
     )
-    subparsers.add_parser("list-presets", help="List built-in project presets")
-    variables_parser = subparsers.add_parser(
-        "variables", help="List variables required by a template"
+    group.add_argument(
+        "--skip", dest="skip", action="store_true",
+        help="Keep existing entries and create only the missing ones.",
     )
-    variables_source = variables_parser.add_mutually_exclusive_group(required=True)
-    variables_source.add_argument("--template", type=Path)
-    variables_source.add_argument("--preset", choices=sorted(PRESETS))
-    variables_parser.add_argument(
-        "--json", action="store_true", help="Print variables as a JSON array"
+    group.add_argument(
+        "--merge", dest="merge", action="store_true",
+        help="Reuse existing folders and fill in missing files.",
     )
-    args = parser.parse_args()
-    if args.command == "list-presets":
-        for name in sorted(PRESETS):
-            print(name)
-        return 0
-    if args.command == "variables":
-        data = PRESETS[args.preset] if args.preset else json.loads(
-            args.template.read_text(encoding="utf-8")
-        )
-        validate_nodes(data)
-        variables = sorted(find_variables(data))
-        if args.json:
-            print(json.dumps(variables))
-        else:
-            for variable in variables:
-                print(variable)
-        return 0
-    if args.command == "validate":
-        variables = load_variables(args.variables_file) if args.variables_file else {}
-        for assignment in args.validate_variables:
-            if "=" not in assignment:
-                parser.error(f"Invalid variable assignment: {assignment!r}")
-            name, value = assignment.split("=", 1)
-            variables[name] = value
-        data = PRESETS[args.preset] if args.preset else json.loads(
-            args.template.read_text(encoding="utf-8")
-        )
-        validate_data(data, variables)
-        print("Template is valid.")
-        return 0
-    variables = load_variables(args.variables_file) if args.variables_file else {}
-    for assignment in args.variables:
+
+
+def _collect_variables(parser: argparse.ArgumentParser, args) -> dict[str, str]:
+    variables = default_variables()
+    for name in ("project_name", "author", "license", "year"):
+        value = getattr(args, name, None)
+        if value:
+            variables[name] = str(value)
+    if getattr(args, "variables_file", None):
+        variables.update(load_variables(args.variables_file))
+    for assignment in getattr(args, "assignments", []) or []:
         if "=" not in assignment:
             parser.error(f"Invalid variable assignment: {assignment!r}")
         name, value = assignment.split("=", 1)
         variables[name] = value
-    if args.preset:
-        count = generate_data(PRESETS[args.preset], args.output, variables,
-                              args.git_init, args.post_commands, args.dry_run, args.force)
-    else:
-        count = generate(args.template, args.output, variables,
-                         args.git_init, args.post_commands, args.dry_run, args.force)
-    print(f"Generated {count} root node(s) in {args.output}")
-    return 0
+    return variables
+
+
+def _load_data(args) -> list:
+    if getattr(args, "preset", None):
+        return PRESETS[args.preset]
+    fmt = getattr(args, "input_format", "auto") or "auto"
+    return load_structure_source(args.template, fmt)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Generate a project from a declarative structure "
+                    "(JSON/YAML/XML or a pasted text tree)."
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    generate_parser = subparsers.add_parser("generate", help="Generate a project")
+    _add_source_arguments(generate_parser)
+    generate_parser.add_argument("--output", required=True, type=Path)
+    _add_variable_arguments(generate_parser)
+    _add_policy_arguments(generate_parser)
+    generate_parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Print the plan (created/overwritten paths) without touching disk.",
+    )
+    generate_parser.add_argument(
+        "--git-init", action="store_true",
+        help="Run git init in the output directory.",
+    )
+    generate_parser.add_argument(
+        "--post", dest="post_commands", action="append", default=[],
+        metavar="COMMAND", help="Run a command after generation; may be repeated.",
+    )
+
+    validate_parser = subparsers.add_parser(
+        "validate", help="Validate a structure without generating files"
+    )
+    _add_source_arguments(validate_parser)
+    _add_variable_arguments(validate_parser)
+
+    subparsers.add_parser("list-presets", help="List built-in project presets")
+
+    variables_parser = subparsers.add_parser(
+        "variables", help="List variables required by a structure"
+    )
+    _add_source_arguments(variables_parser)
+    variables_parser.add_argument(
+        "--json", action="store_true", help="Print variables as a JSON array"
+    )
+
+    args = parser.parse_args()
+
+    if args.command == "list-presets":
+        for name in sorted(PRESETS):
+            print(name)
+        return EXIT_OK
+
+    if args.command == "variables":
+        data = _load_data(args)
+        validate_nodes(data)
+        variables = sorted(find_variables(data))
+        print(json.dumps(variables) if args.json else "\n".join(variables))
+        return EXIT_OK
+
+    variables = _collect_variables(parser, args)
+    data = _load_data(args)
+
+    if args.command == "validate":
+        validate_data(data, variables)
+        print("Structure is valid.")
+        return EXIT_OK
+
+    policy = resolve_policy(force=args.force, skip=args.skip, merge=args.merge)
+    result = generate_data(
+        data, args.output, variables,
+        git_init=args.git_init, post_commands=args.post_commands,
+        dry_run=args.dry_run, policy=policy,
+    )
+    print_plan(result, args.output, args.dry_run)
+    if not args.dry_run:
+        print(f"Generated {len(data)} root node(s) in {args.output}")
+    return EXIT_OK
 
 
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
-    except (OSError, ValueError, json.JSONDecodeError) as error:
+    except CollisionError as error:
+        print(f"Collision error: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_COLLISION)
+    except FileExistsError as error:
         print(f"Error: {error}", file=sys.stderr)
-        raise SystemExit(2)
+        raise SystemExit(EXIT_COLLISION)
+    except GenerationError as error:
+        print(f"Generation failed: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_IO)
+    except (ValueError, json.JSONDecodeError, *_YAML_ERRORS) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_VALIDATION)
+    except OSError as error:
+        print(f"I/O error: {error}", file=sys.stderr)
+        raise SystemExit(EXIT_IO)

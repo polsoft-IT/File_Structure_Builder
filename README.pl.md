@@ -110,6 +110,12 @@ Przed utworzeniem projektu możesz:
 - zainicjalizować repozytorium Git,
 - wykonać próbę typu dry run bez tworzenia plików.
 
+### Języki
+
+Interfejs można przełączać między językami z menu **🌐 Języki** na pasku menu. Menu, pasek narzędzi, tytuły paneli, zakładki i pasek statusu aktualizują się natychmiast, a wybór jest zapamiętywany między sesjami.
+
+Paczki językowe znajdują się w folderze `langs/` jako pliki JSON w kodowaniu UTF-8 — po jednym na język (angielski, polski, niemiecki, hiszpański, francuski). Kluczem wyszukiwania jest angielski tekst źródłowy, więc każdy jeszcze nieprzetłumaczony napis automatycznie wraca do angielskiego. Dodanie nowego języka sprowadza się do wrzucenia kolejnego pliku `xx.json` do folderu `langs/`.
+
 ## Szybki start
 
 ### Uruchomienie z kodu źródłowego
@@ -217,7 +223,7 @@ Przydatne opcje CLI:
 | `Ctrl+O` | Otwórz JSON |
 | `Ctrl+Shift+O` | Otwórz i wykryj format |
 | `Ctrl+T` | Zapisz jako TXT |
-| `Ctrl+Y` | Zapisz jako YAML |
+| `Ctrl+Shift+Y` | Zapisz jako YAML |
 | `Ctrl+B` | Eksportuj BAT |
 | `Ctrl+W` | Wyczyść strukturę |
 | `Ctrl+Z` | Cofnij |
@@ -231,7 +237,7 @@ Przydatne opcje CLI:
 | `F5` | Odśwież podgląd |
 | `Alt+F4` | Zamknij aplikację |
 
-> **Uwaga o `Ctrl+Y`:** skrót jest przypisany zarówno do „Zapisz jako YAML", jak i do „Ponów". Qt realizuje tylko jedno z tych przypisań, więc jeden z tych skrótów może nie działać — w takim wypadku użyj odpowiedniej pozycji w menu.
+> **Uwaga:** `Ctrl+Y` jest zarezerwowany dla „Ponów", dlatego YAML zapisujemy skrótem `Ctrl+Shift+Y`.
 
 ## Budowanie aplikacji
 Wszystkie pliki budowania znajdują się w katalogu `builder/`. Każdy skrypt sam przechodzi do katalogu głównego projektu (czyli do folderu nadrzędnego własnej lokalizacji), instaluje zależności z `requirements-build.txt` i zapisuje wynik w katalogu głównym projektu — można go więc uruchomić z dowolnego miejsca.
@@ -308,7 +314,7 @@ lub bez pytest:
 Sprawdzenie składni:
 
 ```powershell
-.\.venv\Scripts\python.exe -m py_compile file_structure_builder.py fsb_cli.py
+.\.venv\Scripts\python.exe -m py_compile file_structure_builder.py fsb_cli.py fsb_core.py fsb_i18n.py
 ```
 
 > Test `test_post_generation_command_runs_in_output_directory` uruchamia polecenie `python ...`, więc wymaga, aby `python` był dostępny w zmiennej `PATH` (np. po aktywacji `.venv`).
@@ -331,7 +337,7 @@ Sprawdzenie składni:
 
 ## Informacje o programie
 
-**File Structure Builder v1.4.0**<br>
+**File Structure Builder v1.5.0**<br>
 Autor: Sebastian Januchowski<br>
 polsoft.ITS Dev<br>
 Email: [polsoft.its@mail.com](mailto:polsoft.its@mail.com)<br>
@@ -339,7 +345,8 @@ GitHub: [polsoft-it](https://github.com/polsoft-it)
 
 ## Licencja
 
-W tym repozytorium nie zdefiniowano jeszcze osobnego pliku licencji. Przed publiczną dystrybucją warto dodać wybraną licencję open source lub informację o warunkach użytkowania.
+Projekt udostępniany na [licencji MIT](LICENSE).<br>
+Copyright (c) 2026 Sebastian Januchowski (polsoft.ITS).
 
 ---
 
